@@ -39,7 +39,6 @@ const state = {
   closures: [],
   queue: [],
   selectedEmployeeId: null,
-  gps: null,
   mfaFactorId: null,
   mfaMode: null, // 'enroll' | 'challenge'
   developerLoginRecorded: false,
@@ -481,6 +480,11 @@ function renderMonthActions(employeeId, year, month, status) {
 }
 
 async function setMonthStatus(employeeId, year, month, status) {
+  if (status === "approved"
+      && !confirm("Monat freigeben? Alle Fotos dieses Monats werden danach "
+        + "endgültig gelöscht. Zeiteinträge und Beträge bleiben erhalten.")) {
+    return;
+  }
   const payload = {
     employee_id: employeeId, year, month, status,
     submitted_at: status === "submitted" ? new Date().toISOString() : undefined,
@@ -491,7 +495,46 @@ async function setMonthStatus(employeeId, year, month, status) {
     alert(`Monatsstatus konnte nicht geändert werden: ${error.message}`);
     return;
   }
+  // Fotos löschen, sobald Christoph den Monat freigegeben hat. Bei
+  // 'paid'/'locked' werden übrig gebliebene Fotos desselben Monats
+  // ebenfalls gelöscht, falls die Freigabe-Löschung fehlgeschlagen ist.
+  // Die Statusänderung wird bei einem Löschfehler nicht zurückgerollt.
+  if (["approved", "paid", "locked"].includes(status)) {
+    const photoError = await deleteMonthPhotos(employeeId, year, month);
+    if (photoError) {
+      alert("Der Monatsstatus wurde geändert, aber die Fotos konnten nicht "
+        + `vollständig gelöscht werden: ${photoError}. Bitte später beim `
+        + "Sperren/Ausbezahlt-Markieren erneut versuchen oder den "
+        + "Entwickler-Admin informieren.");
+    }
+  }
   await loadAll();
+}
+
+async function deleteMonthPhotos(employeeId, year, month) {
+  const monthPrefix = `${year}-${String(month).padStart(2, "0")}`;
+  const { data: rows, error: selectError } = await state.sb
+    .from("entries")
+    .select("id, photo_path")
+    .eq("employee_id", employeeId)
+    .gte("date", `${monthPrefix}-01`)
+    .lt("date", month === 12
+      ? `${year + 1}-01-01`
+      : `${year}-${String(month + 1).padStart(2, "0")}-01`)
+    .not("photo_path", "is", null);
+  if (selectError) return selectError.message;
+  if (!rows || rows.length === 0) return null;
+
+  const paths = rows.map((r) => r.photo_path).filter(Boolean);
+  const { error: storageError } = await state.sb.storage
+    .from("entry-photos").remove(paths);
+  if (storageError) return storageError.message;
+
+  const { error: updateError } = await state.sb.from("entries")
+    .update({ photo_path: null })
+    .in("id", rows.map((r) => r.id));
+  if (updateError) return updateError.message;
+  return null;
 }
 
 function entryItemHtml(e, monthStatus, pending = false) {
@@ -502,9 +545,6 @@ function entryItemHtml(e, monthStatus, pending = false) {
     e.status === "review" ? `<span class="badge badge-review">Prüfung nötig</span>` : "",
     e.travel_allowance_claimed ? `<span class="badge badge-travel">Fahrpauschale</span>` : "",
   ].join(" ");
-  const gps = e.gps_lat != null
-    ? ` · GPS ${Number(e.gps_lat).toFixed(5)}, ${Number(e.gps_lng).toFixed(5)}`
-    : "";
   const amount = pending ? "" :
     `<div class="entry-amount">${fmtEuro(e.amount)}<br><span class="entry-meta">${fmtHours(e.net_hours)}</span></div>`;
   const actions = pending ? "" : `
@@ -521,7 +561,7 @@ function entryItemHtml(e, monthStatus, pending = false) {
         <div class="entry-title">${fmtDate(e.date)} · ${esc(e.location || "Ohne Ort")} ${badges}</div>
         <div class="entry-meta">
           ${esc(e.activity || "")} · ${fmtTime(e.start_time)}–${fmtTime(e.end_time)}
-          · Pause ${Number(e.break_minutes) || 0} Min.${gps}
+          · Pause ${Number(e.break_minutes) || 0} Min.
         </div>
         <div class="entry-photo-slot"></div>
       </div>
@@ -696,9 +736,6 @@ async function saveEntry(event) {
     end_time: $("entry-end").value,
     break_minutes: Number($("entry-break").value) || 0,
     travel_allowance_claimed: $("entry-travel").checked,
-    gps_lat: state.gps ? state.gps.lat : null,
-    gps_lng: state.gps ? state.gps.lng : null,
-    gps_captured_at: state.gps ? state.gps.at : null,
     client_created_at: new Date().toISOString(),
   };
   if (entry.end_time <= entry.start_time) {
@@ -821,7 +858,6 @@ function resetEntryForm() {
   $("entry-form-title").textContent = "Neuer Eintrag";
   $("btn-entry-save").textContent = "Eintrag speichern";
   $("btn-entry-cancel").classList.add("hidden");
-  clearGps();
   if (isAdminOrDev()) $("entry-employee").value = state.selectedEmployeeId;
 }
 
@@ -837,10 +873,6 @@ function startEditEntry(id) {
   $("entry-end").value = fmtTime(e.end_time);
   $("entry-break").value = e.break_minutes ?? 30;
   $("entry-travel").checked = Boolean(e.travel_allowance_claimed);
-  state.gps = e.gps_lat != null
-    ? { lat: e.gps_lat, lng: e.gps_lng, at: e.gps_captured_at }
-    : null;
-  updateGpsStatus();
   $("entry-form-title").textContent = "Eintrag bearbeiten";
   $("btn-entry-save").textContent = "Änderungen speichern";
   $("btn-entry-cancel").classList.remove("hidden");
@@ -864,46 +896,6 @@ async function approveReviewEntry(id) {
     .update({ status: "open" }).eq("id", id);
   if (error) { alert(error.message); return; }
   await loadAll();
-}
-
-/* GPS: nur ein Punkt auf Knopfdruck, keine Dauerortung. */
-function captureGps() {
-  if (!navigator.geolocation) {
-    $("gps-status").textContent = "GPS wird von diesem Gerät/Browser nicht unterstützt.";
-    return;
-  }
-  $("gps-status").textContent = "Standort wird ermittelt …";
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      state.gps = {
-        lat: pos.coords.latitude,
-        lng: pos.coords.longitude,
-        at: new Date().toISOString(),
-      };
-      updateGpsStatus();
-    },
-    (err) => {
-      $("gps-status").textContent =
-        `Standort konnte nicht ermittelt werden (${err.message}). Eintrag geht auch ohne GPS.`;
-    },
-    { enableHighAccuracy: true, timeout: 15000 }
-  );
-}
-function updateGpsStatus() {
-  if (state.gps) {
-    $("gps-status").textContent =
-      `Standort gesetzt: ${Number(state.gps.lat).toFixed(5)}, ${Number(state.gps.lng).toFixed(5)} ` +
-      "(wird nach 6 Monaten automatisch gelöscht)";
-    $("btn-gps-clear").classList.remove("hidden");
-  } else {
-    clearGps();
-  }
-}
-function clearGps() {
-  state.gps = null;
-  $("gps-status").textContent =
-    "Kein Standort gesetzt. Es wird nur ein Punkt beim Erfassen gespeichert, keine Dauerortung.";
-  $("btn-gps-clear").classList.add("hidden");
 }
 
 /* --------------------------------------------------------------------------
@@ -1256,7 +1248,7 @@ const AUDIT_FIELD_LABELS = {
   employee_id: "Mitarbeiter", date: "Datum", location: "Ort",
   activity: "Tätigkeit", start_time: "Beginn", end_time: "Ende",
   break_minutes: "Pause (Min.)", travel_allowance_claimed: "Fahrpauschale",
-  photo_path: "Foto", gps_lat: "GPS-Breite", gps_lng: "GPS-Länge",
+  photo_path: "Foto",
   status: "Status", hours: "Stunden", travel_allowances: "Fahrpauschalen",
   amount: "Betrag", note: "Notiz", hourly_rate: "Stundenlohn",
   travel_allowance: "Fahrpauschale (Betrag)", valid_from: "Gültig ab",
@@ -1351,12 +1343,18 @@ async function loadAudit() {
       pending: "wartet auf Versand", sending: "wird gesendet",
       sent: "E-Mail gesendet", failed: "Versand fehlgeschlagen",
     };
+    const kindLabels = {
+      developer_login: "Entwickler-Login",
+      developer_change: "Entwickler-Änderung",
+      month_submitted: "Monat eingereicht (Excel-Anhang)",
+    };
     outboxEl.innerHTML = outbox.error
       ? `<p class="empty-note">Benachrichtigungen noch nicht eingerichtet (README Schritt 9).</p>`
       : (outbox.data || []).map((row) => `
         <div class="entry-item"><div class="entry-main">
           <div class="entry-title">${esc(row.subject || row.kind)}</div>
           <div class="entry-meta">${new Date(row.created_at).toLocaleString("de-DE")} ·
+            ${esc(kindLabels[row.kind] || row.kind)} ·
             an ${esc(row.recipient_email)} · ${esc(statusLabels[row.status] || row.status)}
             ${row.attempts ? `· Versuche: ${row.attempts}` : ""}
             ${row.last_error ? `<br>Fehler: ${esc(row.last_error)}` : ""}</div>
@@ -1457,8 +1455,6 @@ function bindUi() {
     $("entry-end").value =
       `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   });
-  $("btn-gps").addEventListener("click", captureGps);
-  $("btn-gps-clear").addEventListener("click", clearGps);
   $("btn-sync-now").addEventListener("click", syncQueue);
 
   $("overview-month").addEventListener("change", renderOverview);

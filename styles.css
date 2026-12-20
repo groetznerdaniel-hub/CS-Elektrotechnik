@@ -131,7 +131,7 @@ input:focus, select:focus { outline: 2px solid var(--blue); outline-offset: 1px;
 }
 .tab.active { background: var(--blue); color: #fff; border-color: var(--blue); }
 
-.stamp-row, .form-actions, .gps-row {
+.stamp-row, .form-actions {
   display: flex;
   gap: 0.6rem;
   flex-wrap: wrap;
